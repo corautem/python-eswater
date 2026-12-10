@@ -14,6 +14,7 @@ import base64
 import binascii
 import json
 import logging
+import time
 from datetime import UTC, datetime
 from types import TracebackType
 from typing import Any
@@ -45,6 +46,10 @@ from .models import Account, Granularity, Meter, UsageReading
 _LOGGER = logging.getLogger(__name__)
 
 _USAGE_DATE_FMT = "%Y-%m-%dT%H:%M:%S"
+
+# Seconds a login's GetAccountSummary may serve get_accounts(): long enough for the
+# lookup that follows authenticate(), short enough that a later one asks again.
+_LOGIN_SUMMARY_MAX_AGE = 30.0
 
 
 def _jwt_expiry(token: str) -> datetime | None:
@@ -98,6 +103,9 @@ class ESWaterClient:
         self._profile_expiry: datetime | None = None
         self._jwt: str | None = None
         self._jwt_expiry: datetime | None = None
+        # GetAccountSummary payload from the last login, used once by get_accounts().
+        self._login_summary: Any = None
+        self._login_summary_at = 0.0
         # Serialises token refresh / re-auth so overlapping calls don't both
         # spend the single-use rotating refresh token (see docs/api.md).
         self._auth_lock = asyncio.Lock()
@@ -147,6 +155,7 @@ class ESWaterClient:
         self._jwt = None
         self._jwt_expiry = None
         self._access_token = None
+        self._login_summary = None
         data = await self._request(
             "POST",
             LOGIN_PATH,
@@ -166,9 +175,10 @@ class ESWaterClient:
         # Register the profile, then establish account context in the session.
         # Both are prerequisites for a smart token that the usage endpoints accept.
         await self._request("POST", SAVE_USER_PROFILE_PATH, json_body=response)
-        await self._request(
+        self._login_summary = await self._request(
             "GET", ACCOUNT_SUMMARY_PATH, params={"personId": "PersonId"}
         )
+        self._login_summary_at = time.monotonic()
 
         self._profile_expiry = _parse_profile_expiry(response.get("expires_in"))
         await self._do_refresh_token()
@@ -234,13 +244,28 @@ class ESWaterClient:
     async def get_accounts(self) -> list[Account]:
         """Return all billing accounts, each populated with its meters."""
         await self._ensure_token()
-        summary = await self._request(
-            "GET", ACCOUNT_SUMMARY_PATH, params={"personId": "PersonId"}
-        )
+        # Reuse a login's summary once, only while recent and listing accounts that parse.
+        summary, self._login_summary = self._login_summary, None
+        accounts: list[Account] | None = None
+        if (
+            isinstance(summary, dict)
+            and isinstance(summary.get("Accounts"), list)
+            and summary["Accounts"]
+            and time.monotonic() - self._login_summary_at <= _LOGIN_SUMMARY_MAX_AGE
+        ):
+            try:
+                accounts = [Account.from_summary(a) for a in summary["Accounts"]]
+            except (KeyError, ValueError, TypeError, AttributeError):
+                accounts = None  # unparsable: fall through to a fresh request
+        if accounts is None:
+            summary = await self._request(
+                "GET", ACCOUNT_SUMMARY_PATH, params={"personId": "PersonId"}
+            )
         try:
-            if not isinstance(summary, dict) or "Accounts" not in summary:
-                raise ValueError("Missing Accounts field.")
-            accounts = [Account.from_summary(a) for a in summary.get("Accounts") or []]
+            if accounts is None:
+                if not isinstance(summary, dict) or "Accounts" not in summary:
+                    raise ValueError("Missing Accounts field.")
+                accounts = [Account.from_summary(a) for a in summary.get("Accounts") or []]
             for account in accounts:
                 # The portal session is bound to a single account at a time
                 # (GetAccountSummary bound it during authenticate()); re-bind
@@ -354,6 +379,9 @@ class ESWaterClient:
             "Accept": "*/*",
             **XHR_HEADER,
         }
+        # Log the path only: the query, headers and bodies carry tokens and identifiers.
+        started = time.monotonic()
+        outcome: int | str = "no response"
         try:
             async with self._session.request(
                 method,
@@ -363,6 +391,7 @@ class ESWaterClient:
                 headers=headers,
                 timeout=self._timeout,
             ) as resp:
+                outcome = resp.status
                 if resp.status == 401:
                     raise InvalidAuth("Session rejected (401).")
                 if resp.status >= 500:
@@ -376,9 +405,19 @@ class ESWaterClient:
                 except (ValueError, UnicodeError) as err:
                     raise ApiError("Portal returned invalid JSON.") from err
         except TimeoutError as err:
+            outcome = type(err).__name__
             raise ServiceUnavailable("Request timed out.") from err
         except aiohttp.ClientError as err:
+            outcome = type(err).__name__
             raise ServiceUnavailable(str(err)) from err
+        finally:
+            _LOGGER.debug(
+                "%s %s: %s in %.0f ms",
+                method,
+                path,
+                outcome,
+                (time.monotonic() - started) * 1000,
+            )
 
 
 def _parse_profile_expiry(value: Any) -> datetime | None:
